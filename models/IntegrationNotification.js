@@ -51,6 +51,8 @@ const integrationNotificationSchema = new mongoose.Schema({
     // com o BotGhost ao mesmo tempo (ordem garantida).
     baseRoleAction: { type: String, default: null },
     memberDiscordId: { type: String, default: null },
+    // Diagnóstico dos campos de cargo entregues no último claim (sem token).
+    claimDiag: { type: mongoose.Schema.Types.Mixed, default: null },
   },
   claimCount: { type: Number, default: 0 },
   message: {

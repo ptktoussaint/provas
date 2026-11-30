@@ -320,3 +320,70 @@ test('corpo ilegível SEM a chave certa não deixa rastro no histórico do aviso
   assert.equal(ok.status, 400);
   assert.equal((await M.Notification.findById(result._id).lean()).history.length, before + 1, 'com chave válida, registra');
 });
+
+// Claim do início da prova (DAFP_STARTED): os cinco campos que o evento do
+// BotGhost usa para tirar a Role base, com valor e tipo exatos.
+test('claim DAFP_STARTED: cinco campos de cargo no contrato, diagnóstico gravado e sem segredos', async () => {
+  const roomId = await createRoom();
+  const { attempt } = await M.lifecycle.startOrResumeAttempt(roomId);
+  const n = await byKey(`dafp_started:${attempt._id}`);
+  assert.ok(n, 'aviso de início criado');
+
+  const c = await claim(n);
+  assert.equal(c.status, 200, JSON.stringify(c.body));
+  const d = c.body.data;
+  // Contrato: tudo texto; posição 1 = REMOVE da Role base para o aluno.
+  assert.equal(d.notificationActionType, 'DAFP_STARTED');
+  assert.equal(d.roleAction1Enabled, 'true');
+  assert.equal(d.roleAction1Type, 'REMOVE');
+  assert.equal(d.roleAction1RoleId, BASE);
+  assert.equal(d.roleAction1MemberDiscordId, STUDENT);
+  assert.equal(d.publishMessage, 'false');
+  for (const k of ['notificationActionType', 'roleAction1Enabled', 'roleAction1Type', 'roleAction1RoleId', 'roleAction1MemberDiscordId']) {
+    assert.equal(typeof d[k], 'string', `${k} é texto`);
+  }
+  // Nome "roleActionEnabled" (sem número) NÃO existe no contrato.
+  assert.equal(d.roleActionEnabled, undefined);
+
+  // Diagnóstico gravado no aviso (o corpo do claim não é guardado).
+  const saved = await M.Notification.findById(n._id).lean();
+  const diag = saved.lease.claimDiag;
+  assert.equal(diag.notificationActionType, 'DAFP_STARTED');
+  assert.equal(diag.slot1.enabled, 'true');
+  assert.equal(diag.slot1.enabledType, 'string');
+  assert.equal(diag.slot1.type, 'REMOVE');
+  assert.equal(diag.slot1.roleId, BASE);
+  assert.equal(diag.slot1.memberDiscordId, STUDENT);
+  assert.equal(diag.slot1.roleIdIsSnowflake, true);
+  assert.equal(diag.roleIdEqualsConfiguredBase, true);
+  assert.equal(diag.roleIdEqualsNoticeRole, true);
+  assert.equal(diag.memberEqualsNoticeMember, true);
+  assert.ok(!JSON.stringify(diag).includes(d.leaseToken), 'diagnóstico sem leaseToken');
+
+  const accepted = events('claim_accepted').find((l) => l.notificationId === String(n._id));
+  assert.equal(accepted.actionType, 'DAFP_STARTED');
+  assert.equal(accepted.role1Enabled, 'true');
+  assert.equal(accepted.role1Type, 'REMOVE');
+  assert.equal(accepted.role1IdIsConfiguredBase, true);
+  assert.equal(accepted.role1MemberIsNoticeMember, true);
+  const logText = JSON.stringify(logs);
+  assert.ok(!logText.includes(d.leaseToken), 'log sem leaseToken');
+  assert.ok(!logText.includes(STUDENT), 'log sem ID do aluno');
+});
+
+test('claim com Role base trocada depois do início: diagnóstico mostra a diferença', async () => {
+  const roomId = await createRoom();
+  const { attempt } = await M.lifecycle.startOrResumeAttempt(roomId);
+  const n = await byKey(`dafp_started:${attempt._id}`);
+  // O aluno começou com BASE; a configuração mudou depois.
+  await H.saveDefaultConfig({
+    operatorIds: { generate: H.OPERATOR, results: H.OPERATOR, promote: H.OPERATOR },
+    dafp: { resultChannelId: DAFP_CHANNEL, baseRoleId: '810000000000000009' },
+  });
+  const c = await claim(n);
+  assert.equal(c.status, 200, JSON.stringify(c.body));
+  assert.equal(c.body.data.roleAction1RoleId, BASE, 'usa a Role removida no início');
+  const diag = (await M.Notification.findById(n._id).lean()).lease.claimDiag;
+  assert.equal(diag.roleIdEqualsConfiguredBase, false);
+  assert.equal(diag.roleIdEqualsNoticeRole, true);
+});

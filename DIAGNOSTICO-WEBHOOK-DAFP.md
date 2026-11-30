@@ -135,3 +135,21 @@ Os outros casos cobrem: resultado e devolução simultâneos, erro no claim, ven
 3. Os Logs do Render contêm `[botghost-api] erro interno`? (seção 3.3)
 4. O BotGhost mostra algum erro de execução do evento do webhook nesses horários?
 5. No Histórico dos avisos novos (depois do deploy), qual linha da tabela 3.1 aparece?
+
+## 7. Os cinco campos de cargo do claim (`DAFP_STARTED`)
+
+**O corpo devolvido por um claim não é guardado** (nem no banco, nem nos Logs do Render, de propósito: leva o `leaseToken`). Por isso, para uma reserva anterior a esta versão (como a da tentativa `…32eb96`) o payload exato **não pode ser reconstituído**. O que o banco guarda dela é só `lease.action` (`none`), `lease.baseRoleAction` e `lease.memberDiscordId`, e o aviso foi criado com `payload.baseRoleId` e `payload.memberDiscordId`.
+
+A partir desta versão cada claim grava `lease.claimDiag`, exibido na aba **Integração BotGhost → Histórico** do aviso, com valor e tipo de:
+
+| Campo no claim (`data.<campo>`) | Valor esperado em `DAFP_STARTED` | Tipo |
+|---|---|---|
+| `notificationActionType` | `DAFP_STARTED` | texto |
+| `roleAction1Enabled` | `true` | **texto** (`"true"`, não o booleano `true`) |
+| `roleAction1Type` | `REMOVE` | texto |
+| `roleAction1RoleId` | Role base (a removida no início da prova) | texto (ID do Discord) |
+| `roleAction1MemberDiscordId` | ID Discord do aluno | texto (ID do Discord) |
+
+Também mostra: `publishMessage` (`false`), se a Role é igual à Role base **configurada hoje** e à **gravada no aviso**, e se o aluno é igual ao gravado no aviso. Nos Logs do Render, o evento `claim_accepted` traz `actionType`, `publishMessage`, `role1Enabled`, `role1Type`, se os dois IDs vieram preenchidos e as três comparações (sem os IDs).
+
+Atenção ao nome: o campo é **`roleAction1Enabled`** (com o número 1). **`roleActionEnabled` não existe** no contrato; se o BotGhost usa `{…roleActionEnabled}` a variável sai vazia e a condição `= true` nunca bate. O valor também é o **texto** `true`: uma condição que compare com booleano pode não casar, conforme como o BotGhost converte.

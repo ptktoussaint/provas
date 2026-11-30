@@ -6,6 +6,7 @@
 const ALLOWED = new Set([
   'notificationId', 'kind', 'attempt', 'httpStatus', 'durationMs', 'ok', 'code', 'outcome', 'action', 'claimCount',
   'leaseAgeMs', 'from', 'to', 'reason', 'tokenSent', 'tokenMatches', 'hasMessageId', 'messageIdValid', 'error', 'phase', 'path', 'status',
+  'actionType', 'publishMessage', 'role1Enabled', 'role1Type', 'role1IdFilled', 'role1MemberFilled', 'role1IdIsConfiguredBase', 'role1IdIsNoticeRole', 'role1MemberIsNoticeMember',
 ]);
 
 function clean(value) {

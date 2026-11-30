@@ -482,6 +482,40 @@ async function dafpResultContent(n, attempt, config, { hasMessage, revision }) {
   return { templateKey: 'dafp_result', action, channelId, messageId: hasMessage ? n.message.messageId : undefined, ctx, pingIds, revision, actionType: 'DAFP_FINISHED', slots, extra: { ...fields, ...legacy(slots) } };
 }
 
+// Diagnóstico seguro do que o claim entregou nos cargos (posição 1): valor,
+// tipo e comparação com a Role base configurada e com o que foi gravado quando
+// o aviso foi criado. Só IDs do Discord (não são segredo) e textos fixos do
+// contrato: nunca leaseToken, chaves nem links. Fica no aviso (aba Integração
+// > Histórico) porque o corpo do claim em si NÃO é guardado.
+function roleDiagnostics(n, built, data, config) {
+  const typeOf = (v) => (v === null ? 'null' : typeof v);
+  const slot = (i) => {
+    const k = `roleAction${i}`;
+    return {
+      enabled: data[`${k}Enabled`], enabledType: typeOf(data[`${k}Enabled`]),
+      type: data[`${k}Type`], typeType: typeOf(data[`${k}Type`]),
+      roleId: data[`${k}RoleId`], roleIdType: typeOf(data[`${k}RoleId`]), roleIdIsSnowflake: isSnowflake(String(data[`${k}RoleId`] || '')),
+      memberDiscordId: data[`${k}MemberDiscordId`], memberType: typeOf(data[`${k}MemberDiscordId`]), memberIsSnowflake: isSnowflake(String(data[`${k}MemberDiscordId`] || '')),
+    };
+  };
+  const p = n.payload || {};
+  const s1 = slot(1);
+  return {
+    at: new Date(),
+    notificationActionType: data.notificationActionType,
+    publishMessage: data.publishMessage,
+    action: data.action,
+    roleActionsPhase: data.roleActionsPhase,
+    slot1: s1,
+    slot2Enabled: data.roleAction2Enabled,
+    slot3Enabled: data.roleAction3Enabled,
+    // Compara com a Role base configurada AGORA e com a gravada no aviso.
+    roleIdEqualsConfiguredBase: Boolean(s1.roleId) && s1.roleId === (config && config.dafp && config.dafp.baseRoleId),
+    roleIdEqualsNoticeRole: p.baseRoleId ? s1.roleId === p.baseRoleId : null,
+    memberEqualsNoticeMember: p.memberDiscordId ? s1.memberDiscordId === p.memberDiscordId : null,
+  };
+}
+
 const ACTION_TYPES = { promotion_announcement: 'PROMOTION_ANNOUNCEMENT', template_test: 'TEMPLATE_TEST', panel_update: 'PANEL_UPDATE', result: 'TCEL_RESULT' };
 
 function claimResponse(n, built, rendered, leaseToken, leaseUntil) {
@@ -569,8 +603,20 @@ async function claim(notificationId) {
         'lease.memberDiscordId': base ? base.memberDiscordId : null,
       },
     });
-    trace('claim_accepted', { notificationId: n._id, kind: n.kind, attempt: n.dispatchAttempts, claimCount: n.claimCount, action: built.action, httpStatus: 200, durationMs: Date.now() - t0 });
-    return { status: 200, code: 'claimed', message: 'Notificação reservada.', data: claimResponse(n, built, rendered, leaseToken, leaseUntil) };
+    const data = claimResponse(n, built, rendered, leaseToken, leaseUntil);
+    // Diagnóstico dos cargos (best-effort: nunca derruba o claim).
+    let diag = null;
+    try {
+      diag = roleDiagnostics(n, built, data, config);
+      await IntegrationNotification.updateOne({ _id: n._id, 'lease.token': leaseToken }, { $set: { 'lease.claimDiag': diag } });
+    } catch (_) { /* diagnóstico é opcional */ }
+    trace('claim_accepted', {
+      notificationId: n._id, kind: n.kind, attempt: n.dispatchAttempts, claimCount: n.claimCount, action: built.action, httpStatus: 200, durationMs: Date.now() - t0,
+      actionType: data.notificationActionType, publishMessage: data.publishMessage, role1Enabled: data.roleAction1Enabled, role1Type: data.roleAction1Type,
+      role1IdFilled: Boolean(data.roleAction1RoleId), role1MemberFilled: Boolean(data.roleAction1MemberDiscordId),
+      role1IdIsConfiguredBase: diag ? diag.roleIdEqualsConfiguredBase : null, role1IdIsNoticeRole: diag ? diag.roleIdEqualsNoticeRole : null, role1MemberIsNoticeMember: diag ? diag.memberEqualsNoticeMember : null,
+    });
+    return { status: 200, code: 'claimed', message: 'Notificação reservada.', data };
   } catch (err) {
     if (!(err instanceof ClaimProblem)) {
       // Erro inesperado DEPOIS de reservar (banco, modelo, dado inconsistente):

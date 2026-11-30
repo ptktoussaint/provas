@@ -182,8 +182,11 @@
         lease.claimedAt ? `última reserva: ${fmtDate(lease.claimedAt)}` : null,
         n.dispatchedAt ? `último disparo: ${fmtDate(n.dispatchedAt)}` : null,
       ].filter(Boolean).join(' · ');
+      const d = lease.claimDiag;
+      const s1 = d && d.slot1;
+      const diagHtml = d && s1 ? `<div class="hint" style="margin:6px 0 0">Campos de cargo entregues no último claim (valor · tipo): notificationActionType=<strong>${esc(d.notificationActionType)}</strong> · publishMessage=<strong>${esc(d.publishMessage)}</strong> · roleAction1Enabled=<strong>${esc(s1.enabled)}</strong> (${esc(s1.enabledType)}) · roleAction1Type=<strong>${esc(s1.type)}</strong> (${esc(s1.typeType)}) · roleAction1RoleId=<strong>${esc(s1.roleId)}</strong> (${esc(s1.roleIdType)}${s1.roleIdIsSnowflake ? '' : ', formato inválido'}) · roleAction1MemberDiscordId=<strong>${esc(s1.memberDiscordId)}</strong> (${esc(s1.memberType)}${s1.memberIsSnowflake ? '' : ', formato inválido'}) · Role = Role base configurada hoje: ${d.roleIdEqualsConfiguredBase ? 'sim' : 'NÃO'} · Role = a gravada no aviso: ${d.roleIdEqualsNoticeRole == null ? 'n/d' : d.roleIdEqualsNoticeRole ? 'sim' : 'NÃO'} · aluno = o gravado no aviso: ${d.memberEqualsNoticeMember == null ? 'n/d' : d.memberEqualsNoticeMember ? 'sim' : 'NÃO'} (${fmtDate(d.at)})</div>` : '<div class="hint" style="margin:6px 0 0">Campos de cargo do claim: não registrados (reserva anterior a este diagnóstico — o corpo do claim não é guardado).</div>';
       const steps = (n.history || []).map((h) => `<li>${fmtDate(h.at)} — <strong>${esc(h.event)}</strong>${h.detail ? ` — ${esc(h.detail)}` : ''}</li>`).join('') || '<li>Sem registros.</li>';
-      row.insertAdjacentHTML('afterend', `<tr class="ig-hist-row"><td colspan="6"><div class="hint" style="margin:0">${esc(head)}</div><ol class="hint" style="margin:6px 0 0 18px">${steps}</ol></td></tr>`);
+      row.insertAdjacentHTML('afterend', `<tr class="ig-hist-row"><td colspan="6"><div class="hint" style="margin:0">${esc(head)}</div>${diagHtml}<ol class="hint" style="margin:6px 0 0 18px">${steps}</ol></td></tr>`);
     }));
     $('ig-notif-page').textContent = `Página ${data.page + 1} de ${data.pages} · ${data.total} aviso(s)`;
     $('ig-notif-prev').disabled = data.page <= 0;

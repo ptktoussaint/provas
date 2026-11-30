@@ -13,6 +13,7 @@ const { sampleContext } = require('./templates/catalog');
 const { userText, fmtNumber, fmtDateTime, mention, roleMention } = require('./format');
 const { boolText } = require('./http');
 const { startRoleActions, finishRoleActions, roleActionFields, isPerfectScore } = require('../lib/examGroups');
+const { trace } = require('./trace');
 
 // Avisos que o bot do BotGhost publica em canais (resultado, anúncio,
 // teste de modelo, atualização do painel). O site NUNCA fala direto com o
@@ -522,17 +523,21 @@ const ROLE_ONLY_RENDER = { ok: true, message: { content: '', embeds: [], allowed
 // fluxo Promover podem tentar juntos — o segundo recebe "already_claimed").
 async function claim(notificationId) {
   if (!mongoose.Types.ObjectId.isValid(notificationId)) return { status: 400, code: 'invalid_id', message: 'ID de notificação inválido.' };
+  const t0 = Date.now();
   await expireLeases();
   const leaseToken = crypto.randomBytes(16).toString('hex');
   const leaseUntil = new Date(Date.now() + LEASE_MS);
+  // lease.action volta a null a cada reserva: só passa a valer quando o
+  // conteúdo foi montado e entregue ao BotGhost. Uma reserva que venceu com
+  // action nulo prova que o BotGhost NUNCA recebeu o conteúdo (ver expireLeases).
   const n = await IntegrationNotification.findOneAndUpdate(
     { _id: notificationId, status: { $in: ['pending', 'dispatched'] } },
-    { $set: { status: 'claimed', 'lease.token': leaseToken, 'lease.until': leaseUntil, 'lease.claimedAt': new Date(), needsUpdate: false }, $inc: { claimCount: 1 }, ...historyPush('claimed') },
+    { $set: { status: 'claimed', 'lease.token': leaseToken, 'lease.until': leaseUntil, 'lease.claimedAt': new Date(), 'lease.action': null, needsUpdate: false }, $inc: { claimCount: 1 }, ...historyPush('claimed') },
     { new: true },
   );
   if (!n) {
-    const cur = await IntegrationNotification.findById(notificationId).select('status message').lean();
-    if (!cur) return { status: 404, code: 'not_found', message: 'Notificação não encontrada.' };
+    const cur = await IntegrationNotification.findById(notificationId).select('status kind message').lean();
+    if (!cur) { trace('claim_refused', { notificationId, code: 'not_found', httpStatus: 404, durationMs: Date.now() - t0 }); return { status: 404, code: 'not_found', message: 'Notificação não encontrada.' }; }
     const map = {
       delivered: [409, 'already_delivered', 'Esta notificação já foi entregue.'],
       claimed: [409, 'already_claimed', 'Outra execução já está cuidando desta notificação.'],
@@ -541,11 +546,12 @@ async function claim(notificationId) {
       failed: [409, 'failed', 'Notificação com falha — reprocesse pela aba Integração BotGhost.'],
     };
     const [status, code, message] = map[cur.status] || [409, 'unavailable', 'Notificação indisponível.'];
+    trace('claim_refused', { notificationId, kind: cur.kind, code, status: cur.status, httpStatus: status, durationMs: Date.now() - t0 });
     return { status, code, message, data: { messageId: cur.message && cur.message.messageId ? cur.message.messageId : '' } };
   }
 
-  const config = await configStore.getConfig({ fresh: true });
   try {
+    const config = await configStore.getConfig({ fresh: true });
     const built = await buildClaimContent(n, config);
     let rendered = ROLE_ONLY_RENDER;
     if (!built.roleOnly) {
@@ -563,12 +569,35 @@ async function claim(notificationId) {
         'lease.memberDiscordId': base ? base.memberDiscordId : null,
       },
     });
+    trace('claim_accepted', { notificationId: n._id, kind: n.kind, attempt: n.dispatchAttempts, claimCount: n.claimCount, action: built.action, httpStatus: 200, durationMs: Date.now() - t0 });
     return { status: 200, code: 'claimed', message: 'Notificação reservada.', data: claimResponse(n, built, rendered, leaseToken, leaseUntil) };
   } catch (err) {
-    if (!(err instanceof ClaimProblem)) throw err;
+    if (!(err instanceof ClaimProblem)) {
+      // Erro inesperado DEPOIS de reservar (banco, modelo, dado inconsistente):
+      // antes, o aviso ficava "reservado" até vencer e virava "ambíguo" sem que
+      // nada tivesse sido entregue ao BotGhost. Agora a reserva é desfeita na
+      // hora, o motivo fica no histórico e o aviso volta à fila (ou esgota).
+      const attempts = n.dispatchAttempts || 1;
+      const exhausted = attempts >= (n.maxDispatchAttempts || 6);
+      const detail = safeError(err);
+      trace('claim_error', { notificationId: n._id, kind: n.kind, attempt: attempts, httpStatus: 500, durationMs: Date.now() - t0, error: detail, to: exhausted ? 'failed' : 'pending' });
+      await IntegrationNotification.updateOne({ _id: n._id, status: 'claimed', 'lease.token': leaseToken }, {
+        $set: {
+          status: exhausted ? 'failed' : 'pending',
+          nextDispatchAt: new Date(Date.now() + backoffMs(attempts)),
+          'lease.token': null,
+          'lease.until': null,
+          lastError: `Erro interno ao montar a reserva (nada foi entregue ao BotGhost): ${detail}`,
+          lastErrorAt: new Date(),
+        },
+        ...historyPush('claim_error', detail),
+      });
+      return { status: 500, code: 'claim_error', message: 'Erro interno ao montar a notificação. O site tentará de novo; nada foi reservado para o BotGhost.' };
+    }
     const set = { status: err.release, 'lease.token': null, 'lease.until': null, lastError: err.message, lastErrorAt: new Date() };
     if (err.release === 'pending') set.nextDispatchAt = new Date(Date.now() + backoffMs(n.dispatchAttempts || 1));
     await IntegrationNotification.updateOne({ _id: n._id }, { $set: set, ...historyPush(`claim_${err.code}`, err.message) });
+    trace('claim_refused', { notificationId: n._id, kind: n.kind, code: err.code, to: err.release, httpStatus: err.status, durationMs: Date.now() - t0 });
     return { status: err.status, code: err.code, message: err.message };
   }
 }
@@ -576,11 +605,55 @@ async function claim(notificationId) {
 // Confirmação do BotGhost. Idempotente: repetir o mesmo ack não duplica
 // nada. Um ack atrasado (reserva já vencida → "ambígua") com o mesmo
 // token resolve a ambiguidade com o ID real da mensagem.
-async function ack(notificationId, { leaseToken, outcome, messageId, channelId, error }) {
+// Todo ack (aceito OU recusado) deixa rastro: linha estruturada nos Logs e,
+// quando recusado, uma entrada no histórico do aviso (visível na aba
+// Integração) com o motivo — antes uma recusa (400/409) não deixava nada.
+async function ack(notificationId, body = {}) {
+  const t0 = Date.now();
+  const info = {};
+  let out;
+  try {
+    out = await ackCore(notificationId, body, info);
+  } catch (err) {
+    trace('ack_error', { notificationId, outcome: body.outcome, httpStatus: 500, durationMs: Date.now() - t0, error: safeError(err) });
+    throw err;
+  }
+  const refused = out.status >= 400;
+  trace(refused ? 'ack_refused' : 'ack_accepted', {
+    notificationId,
+    kind: info.kind,
+    outcome: body.outcome || '',
+    httpStatus: out.status,
+    code: out.code,
+    status: info.status,
+    durationMs: Date.now() - t0,
+    leaseAgeMs: info.leaseAgeMs,
+    tokenSent: info.tokenSent,
+    tokenMatches: info.tokenMatches,
+    hasMessageId: info.hasMessageId,
+    messageIdValid: info.messageIdValid,
+  });
+  if (refused && info.exists) {
+    await IntegrationNotification.updateOne({ _id: notificationId }, historyPush('ack_refused', `${out.code} (${body.outcome || 'sem outcome'}; token ${info.tokenSent ? (info.tokenMatches ? 'confere' : 'não confere') : 'ausente'}; status ${info.status})`)).catch(() => {});
+  }
+  return out;
+}
+
+async function ackCore(notificationId, { leaseToken, outcome, messageId, channelId, error }, info) {
   if (!mongoose.Types.ObjectId.isValid(notificationId)) return { status: 400, code: 'invalid_id', message: 'ID de notificação inválido.' };
   const n = await IntegrationNotification.findById(notificationId);
   if (!n) return { status: 404, code: 'not_found', message: 'Notificação não encontrada.' };
   const token = String(leaseToken || '');
+  Object.assign(info, {
+    exists: true,
+    kind: n.kind,
+    status: n.status,
+    tokenSent: Boolean(token),
+    tokenMatches: Boolean(token) && Boolean(n.lease && n.lease.token) && n.lease.token === token,
+    leaseAgeMs: n.lease && n.lease.claimedAt ? Date.now() - new Date(n.lease.claimedAt).getTime() : null,
+    hasMessageId: Boolean(String(messageId || '').trim()),
+    messageIdValid: isSnowflake(String(messageId || '').trim()),
+  });
 
   if (outcome === 'delivered') {
     // Aviso só de cargos (início DAFP, resultado DAFP excluído antes de
@@ -719,45 +792,74 @@ async function afterDelivered(n, { byBot = true } = {}) {
   }
 }
 
-// Reserva vencida: EDIÇÃO pode ser refeita com segurança (edita a mesma
-// mensagem); ENVIO vira "ambíguo" — a mensagem pode ter saído — e só o
-// admin decide (conferir o canal e informar o ID, ou reenviar).
+// Reserva vencida (2 min sem ack válido), por tipo de ação:
+// - EDIÇÃO: refaz com segurança (edita a mesma mensagem);
+// - SÓ CARGOS (none): refazer deixa o mesmo estado final, mas cada reserva
+//   sem ack CONTA como tentativa e esgota em "com falha";
+// - ação NULA: a reserva foi aberta mas o site nunca chegou a entregar o
+//   conteúdo ao BotGhost (erro interno/reinício no meio do claim). Nada
+//   pode ter sido publicado: volta para a fila (antes virava "ambíguo");
+// - ENVIO: vira "ambíguo" (a mensagem pode ter saído) e só o admin decide.
 async function expireLeases(now = new Date()) {
-  await IntegrationNotification.updateMany(
-    { status: 'claimed', 'lease.until': { $lt: now }, 'lease.action': 'edit' },
-    { $set: { status: 'pending', nextDispatchAt: now }, ...historyPush('lease_expired_retry') },
-  );
-  // Só cargos (action none, DAFP): refazer é seguro — adicionar/remover um
-  // cargo de novo deixa o mesmo estado final. Mas cada reserva sem
-  // confirmação CONTA como tentativa, com espera crescente: se o BotGhost
-  // reserva e nunca confirma (ex.: ramo do evento não configurado), o aviso
-  // esgota e fica "com falha", em vez de ser disparado a cada 2 minutos
-  // para sempre.
-  const roleOnly = await IntegrationNotification.find({ status: 'claimed', 'lease.until': { $lt: now }, 'lease.action': 'none' }).select('_id dispatchAttempts maxDispatchAttempts');
-  for (const r of roleOnly) {
-    const exhausted = (r.dispatchAttempts || 0) >= (r.maxDispatchAttempts || 6);
-    await IntegrationNotification.updateOne({ _id: r._id, status: 'claimed', 'lease.until': { $lt: now } }, {
+  const ageOf = (d) => (d.lease && d.lease.claimedAt ? now.getTime() - new Date(d.lease.claimedAt).getTime() : null);
+  const expired = (extra) => IntegrationNotification.find({ status: 'claimed', 'lease.until': { $lt: now }, ...extra }).select('_id kind dispatchAttempts maxDispatchAttempts lease').lean();
+  const note = (d, to, reason) => trace('lease_expired', { notificationId: d._id, kind: d.kind, from: 'claimed', to, reason, action: d.lease && d.lease.action, attempt: d.dispatchAttempts, leaseAgeMs: ageOf(d) });
+
+  for (const d of await expired({ 'lease.action': 'edit' })) {
+    const r = await IntegrationNotification.updateOne({ _id: d._id, status: 'claimed', 'lease.until': { $lt: now } }, { $set: { status: 'pending', nextDispatchAt: now }, ...historyPush('lease_expired_retry') });
+    if (r.modifiedCount) note(d, 'pending', 'edição sem ack: será refeita');
+  }
+
+  const retryOrFail = async (d, { retryText, failText, retryEvent, failEvent, reason }) => {
+    const exhausted = (d.dispatchAttempts || 0) >= (d.maxDispatchAttempts || 6);
+    const r = await IntegrationNotification.updateOne({ _id: d._id, status: 'claimed', 'lease.until': { $lt: now } }, {
       $set: exhausted
-        ? { status: 'failed', 'lease.token': null, lastError: 'O BotGhost reservou este aviso de cargo e nunca confirmou (ack). Confira no BotGhost o ramo DAFP_STARTED/DAFP_FINISHED do evento do webhook.', lastErrorAt: now }
-        : { status: 'pending', nextDispatchAt: new Date(now.getTime() + backoffMs(r.dispatchAttempts || 1)), lastError: 'Reserva vencida sem confirmação do BotGhost (ack): nova tentativa.', lastErrorAt: now },
-      ...historyPush(exhausted ? 'lease_expired_failed' : 'lease_expired_retry'),
+        ? { status: 'failed', 'lease.token': null, lastError: failText, lastErrorAt: now }
+        : { status: 'pending', 'lease.token': null, nextDispatchAt: new Date(now.getTime() + backoffMs(d.dispatchAttempts || 1)), lastError: retryText, lastErrorAt: now },
+      ...historyPush(exhausted ? failEvent : retryEvent),
+    });
+    if (r.modifiedCount) note(d, exhausted ? 'failed' : 'pending', reason);
+  };
+
+  for (const d of await expired({ 'lease.action': 'none' })) {
+    await retryOrFail(d, {
+      retryText: 'Reserva vencida sem confirmação do BotGhost (ack): nova tentativa.',
+      failText: 'O BotGhost reservou este aviso de cargo e nunca confirmou (ack). Confira no BotGhost o ramo DAFP_STARTED/DAFP_FINISHED do evento do webhook.',
+      retryEvent: 'lease_expired_retry',
+      failEvent: 'lease_expired_failed',
+      reason: 'só cargos: sem ack em 2 min',
     });
   }
-  // Envio de mensagem: vira "ambíguo" (a mensagem pode ter saído).
-  await IntegrationNotification.updateMany(
-    { status: 'claimed', 'lease.until': { $lt: now }, 'lease.action': { $nin: ['edit', 'none'] } },
-    { $set: { status: 'ambiguous', lastError: 'A reserva venceu sem confirmação: a mensagem pode ter sido publicada. Confira o canal.', lastErrorAt: now }, ...historyPush('lease_expired_ambiguous') },
-  );
+
+  for (const d of await expired({ 'lease.action': null })) {
+    await retryOrFail(d, {
+      retryText: 'A reserva foi aberta, mas o site não terminou de montar o conteúdo (erro interno ou reinício): nada foi entregue ao BotGhost. Nova tentativa.',
+      failText: 'A reserva foi aberta várias vezes, mas o site não conseguiu montar o conteúdo (erro interno). Nada foi entregue ao BotGhost. Veja o histórico do aviso e os Logs (claim_error).',
+      retryEvent: 'lease_expired_no_content',
+      failEvent: 'lease_expired_no_content_failed',
+      reason: 'claim incompleto: BotGhost nunca recebeu o conteúdo',
+    });
+  }
+
+  for (const d of await expired({ 'lease.action': { $nin: ['edit', 'none', null] } })) {
+    const r = await IntegrationNotification.updateOne({ _id: d._id, status: 'claimed', 'lease.until': { $lt: now } }, {
+      $set: { status: 'ambiguous', lastError: 'A reserva venceu sem confirmação: a mensagem pode ter sido publicada. Confira o canal.', lastErrorAt: now },
+      ...historyPush('lease_expired_ambiguous'),
+    });
+    if (r.modifiedCount) note(d, 'ambiguous', 'envio sem ack em 2 min: o BotGhost recebeu o conteúdo e não confirmou');
+  }
+
   // Webhook disparado mas nenhum evento veio reservar: volta para a fila.
-  const stale = await IntegrationNotification.find({ status: 'dispatched', dispatchedAt: { $lt: new Date(now.getTime() - DISPATCH_CLAIM_TIMEOUT_MS) } }).select('_id dispatchAttempts maxDispatchAttempts');
+  const stale = await IntegrationNotification.find({ status: 'dispatched', dispatchedAt: { $lt: new Date(now.getTime() - DISPATCH_CLAIM_TIMEOUT_MS) } }).select('_id kind dispatchAttempts maxDispatchAttempts dispatchedAt');
   for (const s of stale) {
     const exhausted = s.dispatchAttempts >= (s.maxDispatchAttempts || 6);
-    await IntegrationNotification.updateOne({ _id: s._id, status: 'dispatched' }, {
+    const r = await IntegrationNotification.updateOne({ _id: s._id, status: 'dispatched' }, {
       $set: exhausted
         ? { status: 'failed', lastError: 'O webhook foi disparado, mas o evento do BotGhost nunca reservou a notificação. Confira o evento do webhook no BotGhost.', lastErrorAt: now }
         : { status: 'pending', nextDispatchAt: new Date(now.getTime() + backoffMs(s.dispatchAttempts)) },
       ...historyPush(exhausted ? 'never_claimed' : 'not_claimed_retry'),
     });
+    if (r.modifiedCount) trace('dispatch_not_claimed', { notificationId: s._id, kind: s.kind, from: 'dispatched', to: exhausted ? 'failed' : 'pending', attempt: s.dispatchAttempts, reason: 'webhook disparado e nenhum claim em 3 min', leaseAgeMs: now.getTime() - new Date(s.dispatchedAt).getTime() });
   }
 }
 
@@ -792,10 +894,18 @@ async function adminResolveAmbiguous(id, { mode, messageId, channelId }, actor) 
   await logSecurityEvent('integration_notification_ambiguous_resolved', { meta: { id: String(id), mode, by: actor } });
 }
 
+// Pedido recusado ANTES de chegar ao claim/ack (corpo que não é JSON, grande
+// demais): registra no histórico do aviso, para o admin ver o que o BotGhost
+// enviou de errado.
+async function recordRefusal(notificationId, event, detail) {
+  if (!mongoose.Types.ObjectId.isValid(notificationId)) return;
+  await IntegrationNotification.updateOne({ _id: notificationId }, historyPush(event, detail)).catch(() => {});
+}
+
 module.exports = {
   announcementContext,
   syncResultNotification, createAnnouncement, createTemplateTest, createPanelUpdate, createDafpStartNotification, startKey,
   ensureBaseRoleRestore, restoreKey, dispatchHoldReason,
-  claim, ack, expireLeases, adminRetry, adminResolveAmbiguous, backoffMs, safeError,
+  claim, ack, expireLeases, recordRefusal, adminRetry, adminResolveAmbiguous, backoffMs, safeError,
   LEASE_MS, DISPATCH_CLAIM_TIMEOUT_MS,
 };

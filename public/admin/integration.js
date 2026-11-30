@@ -151,14 +151,14 @@
       if (n.templateKey) detail.push(`modelo ${n.templateKey}`);
       if (n.message && n.message.messageId) detail.push(`mensagem ${n.message.messageId}`);
       if (n.lastError) detail.push(n.lastError);
-      const actions = [];
+      const actions = [`<button class="small-btn secondary-btn" data-hist="${esc(n._id)}" title="Linha do tempo deste aviso (disparo, reserva, confirmação)">Histórico</button>`];
       if (['failed', 'pending'].includes(n.status)) actions.push(`<button class="small-btn secondary-btn" data-retry="${esc(n._id)}">Reprocessar agora</button>`);
       if (n.status === 'ambiguous') {
         actions.push(`<button class="small-btn secondary-btn" data-amb-delivered="${esc(n._id)}" title="A mensagem está no canal: informe o ID dela">Já está no canal</button>`);
         actions.push(`<button class="small-btn danger-btn" data-amb-resend="${esc(n._id)}" title="Só se você conferiu que a mensagem NÃO saiu">Reenviar</button>`);
       }
       return `
-      <tr>
+      <tr data-row="${esc(n._id)}">
         <td>${fmtDate(n.updatedAt)}</td>
         <td>${esc(KIND_TEXT[n.kind] || n.kind)}</td>
         <td>${badge(NOTIF_STATUS[n.status] || [n.status, 'badge-neutral'])}</td>
@@ -167,6 +167,24 @@
         <td>${actions.join(' ')}</td>
       </tr>`;
     }).join('') || '<tr><td colspan="6" class="list-empty">Nenhum aviso.</td></tr>';
+    // Linha do tempo: cada passo do aviso (criado → webhook com status HTTP e
+    // duração → reserva (claim) → confirmação (ack) ou recusa/vencimento).
+    const byId = new Map(data.items.map((n) => [String(n._id), n]));
+    tbody.querySelectorAll('[data-hist]').forEach((btn) => btn.addEventListener('click', () => {
+      const row = btn.closest('tr');
+      const open = row.nextElementSibling && row.nextElementSibling.classList.contains('ig-hist-row');
+      if (open) { row.nextElementSibling.remove(); return; }
+      const n = byId.get(btn.dataset.hist);
+      const lease = n.lease || {};
+      const head = [
+        `reservas feitas pelo BotGhost: ${n.claimCount || 0}`,
+        `tipo da última reserva: ${lease.action || '— (conteúdo nunca foi entregue ao BotGhost)'}`,
+        lease.claimedAt ? `última reserva: ${fmtDate(lease.claimedAt)}` : null,
+        n.dispatchedAt ? `último disparo: ${fmtDate(n.dispatchedAt)}` : null,
+      ].filter(Boolean).join(' · ');
+      const steps = (n.history || []).map((h) => `<li>${fmtDate(h.at)} — <strong>${esc(h.event)}</strong>${h.detail ? ` — ${esc(h.detail)}` : ''}</li>`).join('') || '<li>Sem registros.</li>';
+      row.insertAdjacentHTML('afterend', `<tr class="ig-hist-row"><td colspan="6"><div class="hint" style="margin:0">${esc(head)}</div><ol class="hint" style="margin:6px 0 0 18px">${steps}</ol></td></tr>`);
+    }));
     $('ig-notif-page').textContent = `Página ${data.page + 1} de ${data.pages} · ${data.total} aviso(s)`;
     $('ig-notif-prev').disabled = data.page <= 0;
     $('ig-notif-next').disabled = data.page >= data.pages - 1;

@@ -66,7 +66,10 @@ test('prova finalizada: nota salva primeiro, aviso na fila, webhook oficial, cla
   const vars = Object.fromEntries(hook.calls[0].body.variables.map((v) => [v.variable, v.value]));
   assert.equal(vars['{tcel_notification_id}'], String(n._id));
   // O webhook só leva o ID — nunca nota, nome ou link.
-  assert.ok(!JSON.stringify(hook.calls[0].body).includes('80'));
+  // O webhook leva SÓ o ID e o tipo do aviso: nunca a nota. (Não procurar "80"
+  // no texto: o ID aleatório do aviso pode conter "80" por acaso.)
+  assert.deepEqual(hook.calls[0].body.variables.map((v) => v.variable), ['{tcel_notification_id}', '{tcel_notification_kind}']);
+  assert.ok(!/nota|score|pontos/i.test(JSON.stringify(hook.calls[0].body)));
   assert.equal((await M.Notification.findById(n._id)).status, 'dispatched', '200 do webhook não é entrega');
 
   const c = await claim(n._id);

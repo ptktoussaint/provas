@@ -37,6 +37,15 @@ async function logThrottled(type, key, meta) {
   await logSecurityEvent(type, { meta });
 }
 
+// A chave do pedido confere? (sem efeitos colaterais; usado antes da
+// autenticação normal só para decidir se um pedido merece rastro no histórico.)
+function hasValidKey(req, getEnv) {
+  const env = getEnv();
+  if (!env.enabled || !env.siteApiKey || env.siteApiKey.length < MIN_KEY_LENGTH) return false;
+  const m = String(req.get('authorization') || '').match(/^Bearer\s+(\S+)$/i);
+  return Boolean(m) && safeEqual(m[1], env.siteApiKey);
+}
+
 function createKeyAuth(getEnv) {
   return function botghostKeyAuth(req, res, next) {
     const env = getEnv();
@@ -156,4 +165,4 @@ async function resolveActor(req, action, getEnv) {
   };
 }
 
-module.exports = { createKeyAuth, resolveActor, parseActorRoleIds, safeEqual, MIN_KEY_LENGTH };
+module.exports = { createKeyAuth, hasValidKey, resolveActor, parseActorRoleIds, safeEqual, MIN_KEY_LENGTH };

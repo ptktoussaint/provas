@@ -19,6 +19,7 @@ class ApiError extends Error {
 function reply(res, status, code, message, data = {}) {
   const out = { ...data };
   if (out.displayText == null || out.displayText === '') out.displayText = message;
+  if (res.locals) res.locals.traceCode = code;
   res.status(status).json({ ok: status < 400, code, message, data: out });
 }
 

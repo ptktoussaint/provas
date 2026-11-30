@@ -1,6 +1,6 @@
 const express = require('express');
 const rateLimit = require('express-rate-limit');
-const { createKeyAuth, resolveActor } = require('./auth');
+const { createKeyAuth, hasValidKey, resolveActor } = require('./auth');
 const { idempotent } = require('./idempotency');
 const {
   ApiError, reply, wrap, reqSnowflake, reqUserInput, optText, reqText, optObjectId, reqObjectId, optInt, csvList, boolText,
@@ -13,6 +13,7 @@ const rooms = require('./roomsService');
 const results = require('./resultsService');
 const promotions = require('./promotionsService');
 const notifications = require('./notifications');
+const { trace } = require('./trace');
 const dafp = require('./dafpService');
 const { MAX_SELECTIONS } = require('./selection');
 
@@ -26,11 +27,39 @@ const ACTIONS = { generate: 'generate', results: 'results', promote: 'promote', 
 function createIntegrationRouter({ getEnv, getPublicBaseUrl, onNotificationCreated = () => {} }) {
   const router = express.Router();
 
+  // Rastro de TODO pedido de claim/ack (inclusive recusados antes de chegar
+  // na regra: chave errada, limite, corpo inválido): notificationId, fase,
+  // status HTTP, motivo e duração. Nada de corpo, token ou chave.
+  let lastDeniedTrace = 0;
+  router.use('/notifications', (req, res, next) => {
+    const m = String(req.path).match(/^\/([a-f0-9]{24})\/(claim|ack)$/i);
+    if (!m || req.method !== 'POST') return next();
+    const t0 = Date.now();
+    res.on('finish', () => {
+      // Sem chave válida (401/429) o Log sai no máximo a cada 10 s: não vira
+      // um jeito de encher os Logs.
+      if (res.statusCode === 401 || res.statusCode === 429) {
+        if (Date.now() - lastDeniedTrace < 10000) return;
+        lastDeniedTrace = Date.now();
+      }
+      trace(`http_${m[2].toLowerCase()}`, { notificationId: m[1], phase: m[2].toLowerCase(), httpStatus: res.statusCode, code: res.locals.traceCode, durationMs: Date.now() - t0 });
+    });
+    return next();
+  });
+
   // Tamanho máximo pequeno: nenhum pedido legítimo passa de poucos KB.
   router.use(express.json({ limit: '32kb' }));
-  router.use((err, req, res, next) => {
-    if (err && err.type === 'entity.too.large') return reply(res, 413, 'payload_too_large', 'Pedido grande demais.');
-    if (err && err.type === 'entity.parse.failed') return reply(res, 400, 'invalid_json', 'Corpo do pedido não é JSON válido. Confira o Request Body no BotGhost.');
+  router.use(async (err, req, res, next) => {
+    const m = String(req.originalUrl || '').match(/\/notifications\/([a-f0-9]{24})\/(claim|ack)(?:\?|$)/i);
+    if (err && (err.type === 'entity.too.large' || err.type === 'entity.parse.failed')) {
+      const code = err.type === 'entity.too.large' ? 'payload_too_large' : 'invalid_json';
+      // Só pedidos com a chave certa deixam rastro no histórico do aviso (o
+      // corpo é lido antes da autenticação; sem isso qualquer um poderia
+      // encher o histórico de um aviso).
+      if (m && hasValidKey(req, getEnv)) await notifications.recordRefusal(m[1], `${m[2].toLowerCase()}_refused`, `${code}: o BotGhost enviou um corpo que o site não conseguiu ler`);
+      if (err.type === 'entity.too.large') return reply(res, 413, 'payload_too_large', 'Pedido grande demais.');
+      return reply(res, 400, 'invalid_json', 'Corpo do pedido não é JSON válido. Confira o Request Body no BotGhost.');
+    }
     return next(err);
   });
 

@@ -3,6 +3,7 @@ const ExamAttempt = require('../models/ExamAttempt');
 const notifications = require('./notifications');
 const configStore = require('./configStore');
 const { triggerWebhook } = require('./webhookClient');
+const { trace } = require('./trace');
 
 // Despacha as notificações pendentes para o webhook do BotGhost. Roda no
 // próprio processo do site e SÓ enquanto ele está acordado (Render
@@ -69,10 +70,16 @@ class NotificationDispatcher {
           $inc: { dispatchAttempts: -1 },
           $push: { history: { $each: [{ at: new Date(), event: 'held_not_dispatched', detail: hold }], $slice: -30 } },
         });
+        trace('webhook_held', { notificationId: n._id, kind: n.kind, reason: hold });
         sent += 1;
         continue;
       }
+      const t0 = Date.now();
       const res = await triggerWebhook({ webhookUrl: env.webhookUrl, webhookApiKey: env.webhookApiKey, notificationId: n._id, kind: n.kind, fetchImpl: this.fetchImpl });
+      res.durationMs = Date.now() - t0;
+      // HTTP 200 aqui só prova que o BotGhost ACEITOU o disparo — não que o
+      // evento rodou nem que algo foi publicado (isso só o claim e o ack provam).
+      trace('webhook_dispatch', { notificationId: n._id, kind: n.kind, attempt: n.dispatchAttempts, ok: res.ok, httpStatus: res.status, durationMs: res.durationMs, error: res.ok ? undefined : res.error });
       await this.recordOutcome(n, res);
       sent += 1;
       if (this.gapMs) await new Promise((r) => setTimeout(r, this.gapMs));
@@ -83,7 +90,7 @@ class NotificationDispatcher {
   async recordOutcome(n, res) {
     const history = (event, detail) => ({ $push: { history: { $each: [{ at: new Date(), event, detail }], $slice: -30 } } });
     if (res.ok) {
-      await IntegrationNotification.updateOne({ _id: n._id }, history('webhook_ok', String(res.status)));
+      await IntegrationNotification.updateOne({ _id: n._id }, history('webhook_ok', `HTTP ${res.status} em ${res.durationMs == null ? '?' : res.durationMs} ms (disparo aceito; a publicação só vale com claim + ack)`));
       await configStore.recordStatus({ lastWebhookOkAt: new Date() });
       return;
     }
@@ -94,7 +101,7 @@ class NotificationDispatcher {
       $set: exhausted
         ? { status: 'failed', lastError: res.error, lastErrorAt: new Date() }
         : { status: 'pending', nextDispatchAt: new Date(Date.now() + wait), lastError: res.error, lastErrorAt: new Date() },
-      ...history(exhausted ? 'webhook_failed' : 'webhook_retry', res.error),
+      ...history(exhausted ? 'webhook_failed' : 'webhook_retry', `HTTP ${res.status || 'sem resposta'} em ${res.durationMs == null ? '?' : res.durationMs} ms: ${res.error}`),
     });
     await configStore.recordStatus({ lastWebhookError: res.error, lastWebhookErrorAt: new Date() }, { force: true });
     this.log.warn(`[botghost] webhook não aceito (${res.status || 'rede'}): ${res.error}`);
